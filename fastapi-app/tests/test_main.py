@@ -4,26 +4,35 @@ from datetime import date
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 
 import main
-from main import app, save_store, load_store, next_due, TodoIn, TodoItem, TodoStore
+from main import app, next_due, Base, ProjectRow, TodoIn, TodoItem, TodoRow
 
 client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
-def setup_and_teardown(tmp_path, monkeypatch):
-    # 실제 todo.json 대신 테스트마다 새 임시 파일 사용 (데이터 보호 + 테스트 간 격리)
-    monkeypatch.setattr(main, "TODO_FILE", tmp_path / "todo.json")
-    save_store(TodoStore())
+def setup_and_teardown():
+    # 테스트마다 테이블을 새로 만든다 → 데이터와 id 시퀀스가 1 부터 다시 시작 (테스트 간 격리)
+    Base.metadata.drop_all(main.engine)
+    Base.metadata.create_all(main.engine)
 
 
-def seed(*ids):                                  # 주어진 id 로 할 일을 미리 저장
-    save_store(TodoStore(todos=[TodoItem(id=i, title=f"할 일 {i}") for i in ids]))
+def seed(count):                                 # API 로 할 일을 count 개 추가 → id 1..count ("할 일 1" …)
+    for i in range(1, count + 1):
+        client.post("/todos", json={"title": f"할 일 {i}"})
 
 
-def stored():                                    # 파일에 저장된 할 일 목록
-    return load_store().todos
+def stored():                                    # DB 에 저장된 할 일 목록 (id 순)
+    with Session(main.engine) as session:
+        return [main.to_item(row) for row in session.scalars(select(TodoRow).order_by(TodoRow.id))]
+
+
+def stored_project_ids():                        # DB 에 저장된 프로젝트 id (id 순)
+    with Session(main.engine) as session:
+        return list(session.scalars(select(ProjectRow.id).order_by(ProjectRow.id)))
 
 
 def make_project(name="업무"):                    # 프로젝트를 만들고 id 를 돌려준다
@@ -47,56 +56,37 @@ def test_model_requires_id():
 
 # ---------- 상태관리 ----------
 
-def test_save_and_load():
-    store = TodoStore(todos=[TodoItem(id=1, title="장보기", priority=1, due_date=date(2026, 10, 31))])
-    save_store(store)
-    assert load_store() == store
-    text = main.TODO_FILE.read_text(encoding="utf-8")
-    assert "장보기" in text                       # 한글이 \uXXXX 로 바뀌지 않음
-    assert '"next_id": 2' in text                # 다음 id 도 함께 저장
-    assert '"due_date": "2026-10-31"' in text    # 날짜는 문자열로 저장
+def test_saved_in_database():                    # 응답만이 아니라 실제로 DB 에 들어갔는지
+    client.post("/todos", json={"title": "장보기", "priority": 1, "due_date": "2026-10-31"})
+    with main.engine.connect() as conn:
+        row = conn.execute(text("SELECT id, title, priority, due_date FROM todos")).one()
+    assert tuple(row) == (1, "장보기", 1, date(2026, 10, 31))  # 한글 그대로, 날짜는 DATE 컬럼
 
 
-def test_v4_file_without_due_date():             # 마감일 이전(v4) 형식도 읽힘
-    main.TODO_FILE.write_text('{"next_id": 3, "todos": [{"id": 1, "title": "옛 할 일"}]}', encoding="utf-8")
-    store = load_store()
-    assert store.todos[0].due_date is None
-    assert store.next_id == 3
-
-
-def test_v42_file_reads():                       # v4.2 형식(프로젝트·새 필드 없음)도 읽힘
-    main.TODO_FILE.write_text('{"next_id": 2, "todos": [{"id": 1, "title": "옛 할 일", "due_date": "2026-10-31"}]}', encoding="utf-8")
-    store = load_store()
-    assert (store.projects, store.next_project_id) == ([], 1)
-    todo = store.todos[0]
-    assert (todo.project_id, todo.subtasks, todo.repeat) == (None, [], None)
-
-
-def test_legacy_list_format():                   # v3 이하 형식(목록만, priority 없음)도 읽힘
-    main.TODO_FILE.write_text('[{"id": 1, "title": "옛 할 일"}, {"id": 3, "title": "옛 할 일 2"}]', encoding="utf-8")
-    store = load_store()
-    assert store.todos[0].priority == 4
-    assert store.next_id == 4                    # 가장 큰 id + 1 부터 이어 쓴다
+def test_priority_checked_by_database():         # API 를 거치지 않고 넣어도 DB 가 1~4 밖을 막는다
+    with Session(main.engine) as session, pytest.raises(Exception, match="priority_range"):
+        session.add(TodoRow(title="Test", priority=5))
+        session.commit()
 
 
 def test_new_id_is_max_plus_one():
-    seed(2, 3)
+    seed(3)
     assert client.post("/todos", json={"title": "Test"}).json()["id"] == 4
 
 
 def test_deleted_id_is_not_reused():             # 가장 큰 id 를 지워도 그 id 는 다시 쓰지 않음
-    seed(1, 2)
+    seed(2)
     client.delete("/todos/2")
     assert client.post("/todos", json={"title": "Test"}).json()["id"] == 3
 
 
-def test_lifecycle():                            # 생성 → 수정 → 삭제 동안 파일 상태 확인
+def test_lifecycle():                            # 생성 → 수정 → 삭제 동안 DB 상태 확인
     todo_id = client.post("/todos", json={"title": "Test"}).json()["id"]
     client.put(f"/todos/{todo_id}", json={"title": "Test", "completed": True})
     assert stored()[0].completed is True
     client.delete(f"/todos/{todo_id}")
     assert stored() == []
-    assert load_store().next_id == todo_id + 1
+    assert client.post("/todos", json={"title": "Next"}).json()["id"] == todo_id + 1
 
 
 # ---------- CRUD ----------
@@ -108,7 +98,7 @@ def test_get_todos_empty():
 
 
 def test_get_todos_with_items():
-    seed(1, 2)
+    seed(2)
     response = client.get("/todos")
     assert response.status_code == 200
     assert [t["id"] for t in response.json()] == [1, 2]
@@ -127,7 +117,7 @@ def test_due_date_roundtrip():                   # 저장 → 다시 읽기 경�
     assert response.status_code == 201
     assert response.json()["due_date"] == "2026-10-31"
     assert client.get("/todos").json()[0]["due_date"] == "2026-10-31"
-    assert '"due_date": "2026-10-31"' in main.TODO_FILE.read_text(encoding="utf-8")
+    assert stored()[0].due_date == date(2026, 10, 31)
 
 
 def test_update_due_date():
@@ -151,7 +141,7 @@ def test_create_todo_strips_whitespace():
 
 
 def test_update_todo():
-    save_store(TodoStore(todos=[TodoItem(id=1, title="Test", priority=1)]))
+    client.post("/todos", json={"title": "Test", "priority": 1})
     response = client.put("/todos/1", json={"title": "Updated"})
     assert response.status_code == 200
     assert response.json()["title"] == "Updated"
@@ -159,7 +149,7 @@ def test_update_todo():
 
 
 def test_delete_todo():
-    seed(1, 2)
+    seed(2)
     response = client.delete("/todos/1")
     assert response.status_code == 204           # 응답 본문 없음
     assert [t.id for t in stored()] == [2]
@@ -170,7 +160,7 @@ def test_update_and_delete_not_found():
     assert client.delete("/todos/1").status_code == 404
 
 
-def test_concurrent_requests():                  # JMeter 에서 나온 문제: 동시 요청 때 빈 파일을 읽어 500, id 중복·누락
+def test_concurrent_requests():                  # JMeter 에서 나온 문제(v4.1.0): 동시 요청 때 500, id 중복·누락
     threads, rounds = 8, 25
     quiet = TestClient(app, raise_server_exceptions=False)  # 500 을 예외 대신 상태 코드로 받는다
 
@@ -187,7 +177,6 @@ def test_concurrent_requests():                  # JMeter 에서 나온 문제: 
     assert set(codes) == {200, 201}              # 500 없음
     ids = [t.id for t in stored()]
     assert sorted(ids) == list(range(1, threads * rounds + 1))  # 빠진 할 일·겹친 id 없음
-    assert load_store().next_id == threads * rounds + 1
 
 
 # ---------- 프로젝트 ----------
@@ -219,7 +208,7 @@ def test_project_duplicate_name():               # 앞뒤 공백·대소문자�
 @pytest.mark.parametrize("payload", [{}, {"name": ""}, {"name": "   "}, {"name": "a" * 31}, {"name": 123}])
 def test_project_name_invalid(payload):
     assert client.post("/projects", json=payload).status_code == 422
-    assert load_store().projects == []
+    assert stored_project_ids() == []
 
 
 def test_project_name_max_length():
@@ -232,7 +221,7 @@ def test_delete_project_deletes_todos():         # 프로젝트를 지우면 그
         client.post("/todos", json={"title": "할 일", "project_id": pid})
     assert client.delete(f"/projects/{work}").status_code == 204
     assert [t.project_id for t in stored()] == [home, None]
-    assert [p.id for p in load_store().projects] == [home]
+    assert stored_project_ids() == [home]
 
 
 def test_project_id_not_reused():
@@ -253,9 +242,9 @@ def test_todo_fields_roundtrip():
     assert created["subtasks"] == [{"title": "숫자 정리", "completed": False}, {"title": "메일", "completed": True}]
     assert (created["project_id"], created["repeat"]) == (pid, "weekly")
     assert client.get("/todos").json() == [created]
-    text = main.TODO_FILE.read_text(encoding="utf-8")
-    assert '"next_project_id": 2' in text
-    assert '"repeat": "weekly"' in text
+    with main.engine.connect() as conn:          # 하위 할 일은 JSONB, 반복은 문자열로 저장
+        subtasks, repeat = conn.execute(text("SELECT subtasks, repeat FROM todos")).one()
+    assert (subtasks[1], repeat) == ({"title": "메일", "completed": True}, "weekly")
 
 
 def test_unknown_project_id():                   # 없는 프로젝트는 422, 저장하지 않음
@@ -317,7 +306,7 @@ def test_repeat_creates_next():
     assert done["id"] == todo["id"]
     assert upcoming == {**todo, "id": todo["id"] + 1, "due_date": "2026-11-27",
                         "subtasks": [{"title": "숫자 정리", "completed": False}, {"title": "메일", "completed": False}]}
-    assert load_store().next_id == todo["id"] + 2
+    assert client.post("/todos", json={"title": "다음"}).json()["id"] == todo["id"] + 2
 
 
 def test_repeat_uncheck_and_recheck():           # 완료 해제 → 다시 완료해도 회차가 또 생기지 않는다
@@ -404,6 +393,21 @@ def test_query_invalid(params):
     assert client.get("/todos", params=params).status_code == 422
 
 
+def test_project_duplicate_name_concurrent():   # 같은 이름을 동시에 만들어도 하나만 (유니크 인덱스)
+    quiet = TestClient(app, raise_server_exceptions=False)
+    with ThreadPoolExecutor(8) as pool:
+        codes = list(pool.map(lambda _: quiet.post("/projects", json={"name": "업무"}).status_code, range(8)))
+    assert sorted(codes) == [201] + [409] * 7
+    assert len(stored_project_ids()) == 1
+
+
+def test_filter_q_like_characters():             # 검색어의 % _ 는 와일드카드가 아니라 글자 그대로
+    for title in ("100% 완료", "1000 완료", "a_b", "axb"):
+        client.post("/todos", json={"title": title})
+    assert query(q="%") == ["100% 완료"]
+    assert query(q="_") == ["a_b"]
+
+
 def test_read_root():
     response = client.get("/")
     assert response.status_code == 200
@@ -411,7 +415,7 @@ def test_read_root():
 
 
 def test_api_version():
-    assert client.get("/openapi.json").json()["info"]["version"] == "5.0.0"
+    assert client.get("/openapi.json").json()["info"]["version"] == "5.1.0"
 
 
 def test_metrics_endpoint():                     # Prometheus 가 수집하는 /metrics 가 살아 있고 문서에는 숨겨져 있다
