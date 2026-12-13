@@ -40,6 +40,7 @@ docker exec influxdb influx -database jmeter -execute "SELECT count(*) FROM jmet
 - 새 기능은 코드 전에 `/intent` 스킬로 `intent/<slug>/intent.md` 를 쓴다. 커밋은 사용자 승인 후.
 - 작업 브랜치에서 작업하고 `main` 으로 PR.
 - SonarQube 토큰은 파일에 쓰지 않는다 (Jenkins Credentials 로만).
+- Jenkins 는 서버에 systemd 서비스로 떠 있고 포트는 **8088** (http://163.239.77.86:8088). 포트 설정은 `/etc/systemd/system/jenkins.service.d/override.conf` 의 `JENKINS_PORT`(sudo 필요).
 
 ## 구조
 
@@ -71,4 +72,5 @@ docker exec influxdb influx -database jmeter -execute "SELECT count(*) FROM jmet
 - **`main.py` 를 고치다 `Instrumentator().instrument(app)...` 줄을 지움** → `/metrics` 가 404 가 되어 Prometheus 수집과 Grafana 대시보드가 빈다. 충돌 해결·리팩터링 때 남아 있는지 확인한다.
 - **서버에서 JMeter 가 `jmeter.log (Permission denied)`, `Cannot write to '/jmeter/report'`** → 이미지는 uid 1000 인데 서버 계정은 도메인 uid 라 `./jmeter` 에 못 쓴다. `--user "$(id -u):$(id -g)"` 로 돌린다. `chmod 777` / `chown 1000` 은 하지 않는다.
 - **에러율 100% + `UnknownHostException: fastapi-app`** → 앱 컨테이너가 `loadtest-net` 에 없다(네트워크 설정 전에 만든 컨테이너). `docker network connect --alias fastapi-app <프로젝트>_loadtest-net FastApi-app2` 로 연결한다. (v5.0.0 부터 할 일은 DB 볼륨에 있어 앱 컨테이너를 다시 만들어도 남는다.)
+- **Jenkins 를 8080 으로 접속** → 2026-12-13 에 8088 로 옮겼다. 서버의 `163.239.77.86:8080`·`8081` 은 쿠버네티스(kube-proxy)가 Snip 앱으로 가로채므로 Jenkins 포트로 쓰지 않는다. `localhost:8080` 과 외부 IP:8080 이 서로 다른 앱을 보여 주는 것도 이 때문이다.
 - **`pytest` 만 돌리고 UI 까지 확인했다고 생각** → `testpaths = ["tests"]` 라 `ui_tests/` 는 따로 `pytest ui_tests` 로 돌려야 한다. `integration_tests/` 는 커밋 33dfed3 에서 삭제됐다.
