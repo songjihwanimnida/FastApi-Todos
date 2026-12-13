@@ -1,30 +1,64 @@
-import json
 import logging
 import os
 import re
 import sys
-import threading
 import time
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from prometheus_fastapi_instrumentator import Instrumentator
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from sqlalchemy import Boolean, CheckConstraint, Date, SmallInteger, String, Text, create_engine, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 BASE_DIR = Path(__file__).resolve().parent       # main.py 가 있는 폴더
-TODO_FILE = BASE_DIR / "todo.json"
 INDEX_FILE = BASE_DIR / "templates" / "index.html"
 
-if not TODO_FILE.exists():                       # 없으면 빈 목록으로 만들어 둔다
-    TODO_FILE.write_text("[]", encoding="utf-8")
 
-app = FastAPI(title="To-Do List API", version="4.2.0")
+def database_url() -> str:
+    url = os.environ.get("DATABASE_URL")
+    if not url:                                  # 비밀번호가 들어가므로 코드에 기본값을 두지 않는다
+        raise RuntimeError("DATABASE_URL 환경 변수가 필요합니다 (예: postgresql+psycopg://todo:<비밀번호>@localhost:5432/todo)")
+    return url
 
-# 요청은 스레드풀에서 동시에 돈다 → 읽기·수정·저장을 한 번에 하나씩 (uvicorn 프로세스 1개 기준, --workers 를 늘리면 부족함)
-STORE_LOCK = threading.Lock()
+
+engine = create_engine(database_url(), pool_pre_ping=True)  # pre_ping: DB 재시작 뒤 끊긴 연결을 버리고 다시 연결
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class TodoRow(Base):                             # todos 테이블
+    __tablename__ = "todos"
+    __table_args__ = (CheckConstraint("priority BETWEEN 1 AND 4", name="priority_range"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)  # PostgreSQL SERIAL → 지운 id 를 다시 쓰지 않는다
+    title: Mapped[str] = mapped_column(String(100))
+    description: Mapped[str] = mapped_column(Text, default="")
+    completed: Mapped[bool] = mapped_column(Boolean, default=False)
+    priority: Mapped[int] = mapped_column(SmallInteger, default=4)
+    due_date: Mapped[date | None] = mapped_column(Date)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    Base.metadata.create_all(engine)             # 테이블이 없을 때만 만든다 (있으면 그대로)
+    yield
+
+
+def get_session():                               # 요청마다 세션 하나, 끝나면 연결을 풀에 돌려준다
+    with Session(engine, expire_on_commit=False) as session:  # commit 뒤 응답을 만들 때 다시 SELECT 하지 않게
+        yield session
+
+
+SessionDep = Annotated[Session, Depends(get_session)]
+
+app = FastAPI(title="To-Do List API", version="5.0.0", lifespan=lifespan)
 
 Instrumentator().instrument(app).expose(app, endpoint="/metrics", include_in_schema=False)  # Prometheus 계측
 
@@ -83,74 +117,47 @@ class TodoItem(TodoIn):                          # 서버가 돌려주는 데이
     id: int
 
 
-class TodoStore(BaseModel):                      # todo.json 전체 — 다음 id 를 따로 저장해 지운 id 를 다시 쓰지 않는다
-    next_id: int = 1
-    todos: list[TodoItem] = []
-
-    @model_validator(mode="after")
-    def next_id_after_max(self) -> "TodoStore":  # 옛 형식·직접 고친 파일에서도 id 가 겹치지 않게
-        self.next_id = max(self.next_id, max((t.id for t in self.todos), default=0) + 1)
-        return self
+def to_item(row: TodoRow) -> TodoItem:
+    return TodoItem(id=row.id, title=row.title, description=row.description,
+                    completed=row.completed, priority=row.priority, due_date=row.due_date)
 
 
-def load_store() -> TodoStore:
-    raw = TODO_FILE.read_text(encoding="utf-8") if TODO_FILE.exists() else "[]"
-    data = json.loads(raw)
-    if isinstance(data, list):                   # v3 이하 형식: 할 일 목록만 저장했다
-        data = {"todos": data}
-    return TodoStore(**data)                     # 저장된 "YYYY-MM-DD" 는 parse_iso_date 가 date 로 바꾼다
+NOT_FOUND = {404: {"description": "To-Do item not found"}}  # get_row 가 던지는 404
 
 
-def save_store(store: TodoStore) -> None:
-    data = json.dumps(store.model_dump(mode="json"), indent=2, ensure_ascii=False)  # date → "YYYY-MM-DD"
-    tmp = TODO_FILE.with_name(TODO_FILE.name + ".tmp")  # 같은 폴더에 다 쓴 뒤 한 번에 바꿔치기
-    tmp.write_text(data, encoding="utf-8")
-    os.replace(tmp, TODO_FILE)                   # 쓰는 도중 멈춰도 todo.json 은 이전 내용 그대로 (빈 파일이 안 생김)
+def get_row(session: Session, todo_id: int) -> TodoRow:
+    row = session.get(TodoRow, todo_id)
+    if row is None:
+        raise HTTPException(404, "To-Do item not found")
+    return row
 
 
-NOT_FOUND = {404: {"description": "To-Do item not found"}}  # find_index 가 던지는 404
+@app.get("/todos")                               # 목록 조회 — id 순서 (추가한 순서)
+def get_todos(session: SessionDep) -> list[TodoItem]:
+    return [to_item(row) for row in session.scalars(select(TodoRow).order_by(TodoRow.id))]
 
 
-def find_index(todos: list[TodoItem], todo_id: int) -> int:
-    for i, todo in enumerate(todos):
-        if todo.id == todo_id:
-            return i
-    raise HTTPException(404, "To-Do item not found")
+@app.post("/todos", status_code=201)             # 추가 — id 는 DB 가 매긴다 (동시 요청에도 겹치지 않음)
+def create_todo(payload: TodoIn, session: SessionDep) -> TodoItem:
+    row = TodoRow(**payload.model_dump())
+    session.add(row)
+    session.commit()
+    return to_item(row)
 
 
-@app.get("/todos")                               # 목록 조회
-def get_todos() -> list[TodoItem]:
-    with STORE_LOCK:                             # Windows 에서는 읽는 중인 파일을 os.replace 할 수 없다
-        return load_store().todos
-
-
-@app.post("/todos", status_code=201)             # 추가 — id 는 서버가 매긴다
-def create_todo(payload: TodoIn) -> TodoItem:
-    with STORE_LOCK:                             # 두 요청이 같은 next_id 를 읽으면 id 가 겹치고 한쪽이 사라진다
-        store = load_store()
-        todo = TodoItem(id=store.next_id, **payload.model_dump())
-        store.todos.append(todo)
-        store.next_id += 1
-        save_store(store)
-    return todo
-
-
-@app.put("/todos/{todo_id}", responses=NOT_FOUND)  # 수정
-def update_todo(todo_id: int, payload: TodoIn) -> TodoItem:
-    with STORE_LOCK:
-        store = load_store()
-        todo = TodoItem(id=todo_id, **payload.model_dump())
-        store.todos[find_index(store.todos, todo_id)] = todo
-        save_store(store)
-    return todo
+@app.put("/todos/{todo_id}", responses=NOT_FOUND)  # 수정 — 전체 교체 (생략한 필드는 기본값)
+def update_todo(todo_id: int, payload: TodoIn, session: SessionDep) -> TodoItem:
+    row = get_row(session, todo_id)
+    for field, value in payload.model_dump().items():
+        setattr(row, field, value)
+    session.commit()
+    return to_item(row)
 
 
 @app.delete("/todos/{todo_id}", status_code=204, responses=NOT_FOUND)  # 삭제
-def delete_todo(todo_id: int) -> None:
-    with STORE_LOCK:
-        store = load_store()
-        del store.todos[find_index(store.todos, todo_id)]
-        save_store(store)
+def delete_todo(todo_id: int, session: SessionDep) -> None:
+    session.delete(get_row(session, todo_id))
+    session.commit()
 
 
 @app.get("/", include_in_schema=False)           # 화면 서빙

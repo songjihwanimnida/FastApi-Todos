@@ -1,5 +1,30 @@
 # 릴리즈 노트
 
+## v5.0.0 — 2026-12-13
+
+할 일을 **PostgreSQL 데이터베이스**에 저장합니다. 이제 새 버전을 배포해도 할 일이 사라지지 않습니다.
+
+### 바뀐 점
+
+**PostgreSQL 저장**
+- 할 일이 `todo.json` 파일 대신 PostgreSQL 18 에 저장됩니다. 데이터는 Docker 볼륨 `postgres-data` 에 남아서 앱 컨테이너를 다시 만들어도 유지됩니다.
+- 배포할 때 `docker cp` 로 백업하고 되돌리지 않아도 됩니다.
+- 할 일을 추가·수정할 때 파일 전체를 다시 쓰지 않습니다. 동시 요청은 DB 가 처리하고, id 는 여전히 겹치지 않으며 지운 id 를 다시 쓰지 않습니다.
+
+### API 변경 (개발자용)
+- 요청과 응답 모양, 상태 코드, 검증 규칙은 바뀌지 않았습니다. API 문서(`/docs`)에 버전 `5.0.0` 이 표시됩니다.
+- 앱을 실행하려면 `DATABASE_URL` 환경 변수가 필요합니다. `docker compose` 로 띄우면 자동으로 설정됩니다.
+- pytest 는 실제 PostgreSQL 의 테스트용 DB `todo_test` 를 씁니다. `TEST_DATABASE_URL` 을 지정해야 합니다(Jenkins 포함).
+
+### 업그레이드 참고
+- **기존 `todo.json` 의 할 일은 옮기지 않습니다.** 빈 DB 로 새로 시작합니다.
+- **`.env` 에 `POSTGRES_PASSWORD` 를 넣어야 합니다.** 없으면 `docker compose` 가 시작하지 않습니다.
+
+  ```bash
+  echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" >> .env
+  docker compose up -d --build fastapi-app      # postgres 컨테이너도 같이 뜬다
+  ```
+
 ## v4.2.0 — 2026-11-07
 
 여러 사람이 **동시에 할 일을 추가·조회해도 오류가 나지 않도록** 저장 방식을 고쳤습니다. 부하 테스트 결과를 실시간으로 보는 **InfluxDB 모니터링**도 추가했습니다.
